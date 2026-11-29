@@ -1,255 +1,214 @@
-"""Application entrypoint for the Kurdistan Region / Iraq Currency, Gold & Silver Telegram Bot."""
+"""
+Production FastAPI Webhook & Cron Entrypoint (`main.py`) for Vercel, Render.com, and Docker.
+
+Routes:
+  - GET  /health           -> 200 OK {"status": "ok"}
+  - POST /webhook/{secret} -> Validates WEBHOOK_SECRET and passes Telegram Update to PTB Application
+  - GET  /cron             -> Validates ?key=<CRON_SECRET>, refreshes live market prices & triggers alerts
+"""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import hmac
 import logging
-import sys
+from typing import Any
 
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+from fastapi import FastAPI, HTTPException, Query, Request
+from telegram import Update
+from telegram.ext import Application
 
 from bot.config import Settings, load_settings
 from bot.db.repository import DatabaseRepository
-from bot.handlers.admin import (
-    broadcast_command,
-    setprice_command,
-    stats_command,
-    updateall_command,
-)
-from bot.handlers.alerts import (
-    build_alert_conversation_handler,
-    delete_alert_callback,
-    my_alerts_handler,
-    recreate_alert_callback,
-)
-from bot.handlers.calculator import (
-    build_calc_conversation_handler,
-    smart_quick_calc_message_handler,
-)
-from bot.handlers.forecast import (
-    gold_forecast_callback_handler,
-    show_gold_forecast_handler,
-)
-from bot.handlers.prices import (
-    prices_callback_handler,
-    show_live_prices_handler,
-)
-from bot.handlers.start import start_command
 from bot.providers.base import PriceProvider
-from bot.providers.iraq_market_provider import IraqMarketPriceProvider
-from bot.providers.market_provider import CompositePriceProvider
 from bot.services.alerts_service import check_and_trigger_alerts
-from bot.services.precious_metals_forecast import PreciousMetalsForecastService
-from bot.utils.keyboards import (
-    BTN_GOLD_FORECAST,
-    BTN_LEGACY_GOLD_FORECAST,
-    BTN_LIVE_PRICES,
-    BTN_MY_ALERTS,
+from local_polling import (
+    _refresh_live_prices,
+    create_application,
+    main as run_local_polling,
 )
 
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
 logger = logging.getLogger(__name__)
 
 
-async def _refresh_live_prices(
-    repo: DatabaseRepository, provider: PriceProvider
-) -> dict[str, float]:
-    """Fetch live parallel-market prices and persist non-admin-pinned rates to SQLite."""
-    current_records = await repo.get_all_prices()
-    current_map = {code: rec.price for code, rec in current_records.items()}
-    fetched = await provider.fetch_prices(current_map)
-
-    updates_to_save: dict[str, float] = {}
-    for code, new_val in fetched.items():
-        existing_rec = current_records.get(code)
-        if existing_rec and existing_rec.source == "admin":
-            continue
-        updates_to_save[code] = new_val
-
-    if updates_to_save:
-        await repo.update_prices_bulk(updates_to_save, source="api")
-    return updates_to_save
+def _secrets_match(provided: str, expected: str) -> bool:
+    """Constant-time comparison requiring a non-empty expected secret."""
+    if not expected or not provided:
+        return False
+    return hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    )
 
 
-async def background_price_and_alert_job(
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
+async def _ensure_runtime_ready(
+    app: FastAPI,
+    register_webhook_on_startup: bool = True,
+) -> tuple[Settings, Application]:
     """
-    Periodic JobQueue callback (runs every CHECK_INTERVAL_SECONDS, default 60s):
-      1. Fetches latest Kurdistan & Iraq parallel market prices (including Gold & Silver).
-      2. Updates non-admin-pinned prices in SQLite.
-      3. Evaluates all active alerts and sends Sorani Kurdish notifications.
+    Ensure the SQLite database, PTB Application, and Telegram webhook are initialized.
+    Works both inside standard ASGI lifespan (Render/Docker) and lazy serverless cold starts (Vercel).
     """
-    repo: DatabaseRepository = context.application.bot_data["repo"]
-    provider: PriceProvider = context.application.bot_data["provider"]
+    cfg: Settings = getattr(app.state, "settings", None) or load_settings()
+    app.state.settings = cfg
 
-    try:
-        await _refresh_live_prices(repo, provider)
-        triggered = await check_and_trigger_alerts(repo, bot=context.bot)
-        if triggered:
-            logger.info(
-                "Background job triggered %d price alert(s).", len(triggered)
+    active_ptb: Application | None = getattr(app.state, "ptb_app", None)
+    owns_ptb = getattr(app.state, "_owns_ptb", False)
+
+    if active_ptb is None:
+        active_ptb = create_application(settings=cfg)
+        app.state.ptb_app = active_ptb
+        owns_ptb = True
+        app.state._owns_ptb = True
+
+    if not getattr(app.state, "_runtime_initialized", False):
+        repo: DatabaseRepository = active_ptb.bot_data["repo"]
+        provider: PriceProvider = active_ptb.bot_data["provider"]
+
+        await repo.init_db()
+        logger.info("SQLite database initialized at %s", cfg.database_path)
+
+        if owns_ptb:
+            try:
+                updated = await _refresh_live_prices(repo, provider)
+                logger.info(
+                    "Startup live price hydration updated %d assets.",
+                    len(updated),
+                )
+            except Exception as exc:
+                logger.warning("Startup price hydration skipped: %s", exc)
+
+            await active_ptb.initialize()
+            await active_ptb.start()
+
+        if (
+            register_webhook_on_startup
+            and cfg.webhook_base_url
+            and cfg.webhook_secret
+        ):
+            webhook_url = (
+                f"{cfg.webhook_base_url.rstrip('/')}/webhook/{cfg.webhook_secret}"
             )
-    except Exception as exc:
-        logger.exception("Error in background_price_and_alert_job: %s", exc)
+            try:
+                await active_ptb.bot.set_webhook(
+                    url=webhook_url,
+                    drop_pending_updates=True,
+                )
+                logger.info("Registered Telegram webhook at %s", webhook_url)
+            except Exception as exc:
+                logger.error("Failed to register Telegram webhook: %s", exc)
+
+        app.state._runtime_initialized = True
+
+    return cfg, active_ptb
 
 
-async def post_init(application: Application) -> None:
-    """Initialize SQLite schema, hydrate live market prices immediately, and schedule JobQueue."""
-    repo: DatabaseRepository = application.bot_data["repo"]
-    provider: PriceProvider = application.bot_data["provider"]
-    settings: Settings = application.bot_data["settings"]
-
-    await repo.init_db()
-    logger.info("SQLite database initialized at %s", settings.database_path)
-
-    # Immediately hydrate live parallel-market prices on startup so the first user sees real rates
-    try:
-        updated = await _refresh_live_prices(repo, provider)
-        logger.info(
-            "Initial live market hydration updated %d asset prices.",
-            len(updated),
-        )
-    except Exception as exc:
-        logger.warning("Initial live price hydration skipped: %s", exc)
-
-    if application.job_queue is not None:
-        application.job_queue.run_repeating(
-            background_price_and_alert_job,
-            interval=settings.check_interval_seconds,
-            first=settings.check_interval_seconds,
-            name="price_and_alert_monitor",
-        )
-        logger.info(
-            "Scheduled background price & alert check every %d seconds.",
-            settings.check_interval_seconds,
-        )
-
-
-def create_application(
+def create_web_app(
+    ptb_app: Application | None = None,
     settings: Settings | None = None,
-    repo: DatabaseRepository | None = None,
-    provider: PriceProvider | None = None,
-    forecast_service: PreciousMetalsForecastService | None = None,
-) -> Application:
-    """Construct and configure the python-telegram-bot Application."""
-    cfg = settings or load_settings()
-    if not cfg.bot_token:
-        raise RuntimeError(
-            "BOT_TOKEN is missing! Copy .env.example to .env and set your Telegram BOT_TOKEN."
+    register_webhook_on_startup: bool = True,
+) -> FastAPI:
+    """
+    Create and configure the FastAPI application wrapping the python-telegram-bot Application.
+    """
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings is not None and getattr(app.state, "settings", None) is None:
+            app.state.settings = settings
+        if ptb_app is not None and getattr(app.state, "ptb_app", None) is None:
+            app.state.ptb_app = ptb_app
+            app.state._owns_ptb = False
+
+        _, active_ptb = await _ensure_runtime_ready(
+            app, register_webhook_on_startup=register_webhook_on_startup
         )
+        try:
+            yield
+        finally:
+            if getattr(app.state, "_owns_ptb", False):
+                try:
+                    await active_ptb.stop()
+                    await active_ptb.shutdown()
+                except Exception as exc:
+                    logger.warning(
+                        "Error shutting down PTB Application: %s", exc
+                    )
 
-    db_repo = repo or DatabaseRepository(cfg.database_path)
-    price_provider = provider or CompositePriceProvider(
-        primary=IraqMarketPriceProvider(
-            gold_api_key=cfg.gold_api_key,
-            local_fx_api_url=cfg.local_fx_api_url,
-            local_fx_api_key=cfg.local_fx_api_key,
+    fastapi_app = FastAPI(
+        title="Kurdistan Currency, Gold & Silver Bot Webhook API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    fastapi_app.state.settings = settings
+    fastapi_app.state.ptb_app = ptb_app
+    fastapi_app.state._owns_ptb = ptb_app is None
+    fastapi_app.state._runtime_initialized = False
+
+    @fastapi_app.get("/health")
+    async def health_check() -> dict[str, str]:
+        """Health check endpoint for Vercel, Render.com, and uptime monitors."""
+        return {"status": "ok"}
+
+    @fastapi_app.post("/webhook/{secret}")
+    async def telegram_webhook(
+        secret: str, request: Request
+    ) -> dict[str, bool]:
+        """Receive Telegram updates via webhook and dispatch to python-telegram-bot."""
+        cfg, active_ptb = await _ensure_runtime_ready(
+            request.app,
+            register_webhook_on_startup=register_webhook_on_startup,
         )
-    )
-    metals_forecaster = forecast_service or PreciousMetalsForecastService(
-        gemini_api_key=cfg.gemini_api_key,
-        gemini_model=cfg.gemini_model,
-    )
+        if not _secrets_match(secret, cfg.webhook_secret):
+            raise HTTPException(
+                status_code=403, detail="Invalid webhook secret"
+            )
 
-    application = (
-        Application.builder()
-        .token(cfg.bot_token)
-        .post_init(post_init)
-        .build()
-    )
+        try:
+            payload: dict[str, Any] = await request.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail="Invalid JSON payload"
+            ) from exc
 
-    application.bot_data["settings"] = cfg
-    application.bot_data["repo"] = db_repo
-    application.bot_data["provider"] = price_provider
-    application.bot_data["forecast_service"] = metals_forecaster
+        update = Update.de_json(payload, active_ptb.bot)
+        if update is not None:
+            await active_ptb.process_update(update)
 
-    # 1. Start & Help commands
-    application.add_handler(CommandHandler(["start", "help"], start_command))
+        return {"ok": True}
 
-    # 2. Admin commands
-    application.add_handler(CommandHandler("setprice", setprice_command))
-    application.add_handler(CommandHandler("updateall", updateall_command))
-    application.add_handler(CommandHandler("stats", stats_command))
-    application.add_handler(CommandHandler("broadcast", broadcast_command))
-
-    # 3. Guided ConversationHandlers (Custom Price Alerts & Guided Calculator)
-    application.add_handler(build_alert_conversation_handler())
-    application.add_handler(build_calc_conversation_handler())
-
-    # 4. Main Menu Reply Keyboard & Commands (Live Prices, Gold & Silver Forecast, My Alerts)
-    application.add_handler(
-        MessageHandler(
-            filters.Regex(f"^{BTN_LIVE_PRICES}$"), show_live_prices_handler
+    @fastapi_app.get("/cron")
+    async def trigger_cron_cycle(
+        request: Request,
+        key: str = Query(default="", description="CRON_SECRET key"),
+    ) -> dict[str, Any]:
+        """
+        External cron trigger endpoint (e.g. cron-job.org every 1-5 minutes):
+        Validates ?key=<CRON_SECRET>, fetches latest live market prices, and checks active alerts.
+        """
+        cfg, active_ptb = await _ensure_runtime_ready(
+            request.app,
+            register_webhook_on_startup=register_webhook_on_startup,
         )
-    )
-    application.add_handler(
-        CommandHandler("prices", show_live_prices_handler)
-    )
-    application.add_handler(
-        MessageHandler(
-            filters.Regex(
-                f"^({BTN_GOLD_FORECAST}|{BTN_LEGACY_GOLD_FORECAST})$"
-            ),
-            show_gold_forecast_handler,
-        )
-    )
-    application.add_handler(
-        CommandHandler("forecast", show_gold_forecast_handler)
-    )
-    application.add_handler(
-        MessageHandler(filters.Regex(f"^{BTN_MY_ALERTS}$"), my_alerts_handler)
-    )
-    application.add_handler(CommandHandler("myalerts", my_alerts_handler))
+        if not _secrets_match(key, cfg.cron_secret):
+            raise HTTPException(status_code=403, detail="Invalid cron key")
 
-    # 5. Inline CallbackQuery handlers
-    application.add_handler(
-        CallbackQueryHandler(prices_callback_handler, pattern=r"^prices:")
-    )
-    application.add_handler(
-        CallbackQueryHandler(
-            gold_forecast_callback_handler, pattern=r"^forecast:"
-        )
-    )
-    application.add_handler(
-        CallbackQueryHandler(delete_alert_callback, pattern=r"^alert_del:\d+$")
-    )
-    application.add_handler(
-        CallbackQueryHandler(
-            recreate_alert_callback, pattern=r"^alert_recreate:\d+$"
-        )
-    )
+        repo: DatabaseRepository = active_ptb.bot_data["repo"]
+        provider: PriceProvider = active_ptb.bot_data["provider"]
 
-    # 6. Smart Quick-Input Calculator fallback for any direct chat text message
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND, smart_quick_calc_message_handler
-        )
-    )
+        updated = await _refresh_live_prices(repo, provider)
+        triggered = await check_and_trigger_alerts(repo, bot=active_ptb.bot)
 
-    return application
+        return {
+            "status": "ok",
+            "updated_assets_count": len(updated),
+            "triggered_alerts_count": len(triggered),
+        }
+
+    return fastapi_app
 
 
-def main() -> None:
-    """Entrypoint to run the Telegram bot via long polling."""
-    try:
-        app = create_application()
-    except RuntimeError as err:
-        logger.error("%s", err)
-        sys.exit(1)
-
-    logger.info("Starting Kurdistan Currency, Gold & Silver Telegram Bot...")
-    app.run_polling(drop_pending_updates=True)
-
+app = create_web_app()
 
 if __name__ == "__main__":
-    main()
+    run_local_polling()
