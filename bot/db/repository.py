@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import aiosqlite
 
@@ -69,7 +70,10 @@ class DatabaseRepository:
     """Async repository managing SQLite persistence for the bot."""
 
     def __init__(self, db_path: str = "data/bot.db") -> None:
-        self.db_path = db_path
+        if os.getenv("VERCEL", "").strip() and db_path == "data/bot.db":
+            self.db_path = "/tmp/bot.db"
+        else:
+            self.db_path = db_path
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
