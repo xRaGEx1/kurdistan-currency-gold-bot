@@ -200,3 +200,17 @@ class TestWebEndpoints:
                 url="https://kurdistan-bot.onrender.com/webhook/my_wh_sec",
                 drop_pending_updates=True,
             )
+
+    def test_vercel_env_sets_tmp_database_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from bot.config import load_settings
+
+        monkeypatch.setenv("VERCEL", "1")
+        monkeypatch.setenv("VERCEL_URL", "kurdistan-bot.vercel.app")
+        monkeypatch.delenv("WEBHOOK_BASE_URL", raising=False)
+        monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+
+        cfg = load_settings()
+        assert cfg.database_path == "/tmp/bot.db"
+        assert cfg.webhook_base_url == "https://kurdistan-bot.vercel.app"

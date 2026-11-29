@@ -1,5 +1,5 @@
 """
-Production FastAPI Webhook & Cron Entrypoint (`web.py`) for 24/7 Render.com deployment.
+Production FastAPI Webhook & Cron Entrypoint (`web.py`) for 24/7 Vercel & Render.com deployment.
 
 Routes:
   - GET  /health           -> 200 OK {"status": "ok"}
@@ -32,41 +32,38 @@ def _secrets_match(provided: str, expected: str) -> bool:
     """Constant-time comparison requiring a non-empty expected secret."""
     if not expected or not provided:
         return False
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+    return hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    )
 
 
-def create_web_app(
-    ptb_app: Application | None = None,
-    settings: Settings | None = None,
+async def _ensure_runtime_ready(
+    app: FastAPI,
     register_webhook_on_startup: bool = True,
-) -> FastAPI:
+) -> tuple[Settings, Application]:
     """
-    Create and configure the FastAPI application wrapping the python-telegram-bot Application.
+    Ensure the SQLite database, PTB Application, and Telegram webhook are initialized.
+    Works both inside standard ASGI lifespan (Render/Docker) and lazy serverless cold starts (Vercel).
     """
+    cfg: Settings = getattr(app.state, "settings", None) or load_settings()
+    app.state.settings = cfg
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        cfg: Settings = getattr(app.state, "settings", None) or settings or load_settings()
-        app.state.settings = cfg
+    active_ptb: Application | None = getattr(app.state, "ptb_app", None)
+    owns_ptb = getattr(app.state, "_owns_ptb", False)
 
-        existing_ptb: Application | None = getattr(app.state, "ptb_app", None) or ptb_app
-        owns_ptb = existing_ptb is None
+    if active_ptb is None:
+        active_ptb = create_application(settings=cfg)
+        app.state.ptb_app = active_ptb
+        owns_ptb = True
+        app.state._owns_ptb = True
 
-        if existing_ptb is None:
-            active_ptb = create_application(settings=cfg)
-            app.state.ptb_app = active_ptb
-        else:
-            active_ptb = existing_ptb
-            app.state.ptb_app = active_ptb
-
+    if not getattr(app.state, "_runtime_initialized", False):
         repo: DatabaseRepository = active_ptb.bot_data["repo"]
         provider: PriceProvider = active_ptb.bot_data["provider"]
 
-        # 1. Initialize SQLite database schema and seed defaults if empty
         await repo.init_db()
         logger.info("SQLite database initialized at %s", cfg.database_path)
 
-        # 2. Hydrate live market prices on startup (only in production when owns_ptb is True)
         if owns_ptb:
             try:
                 updated = await _refresh_live_prices(repo, provider)
@@ -80,7 +77,6 @@ def create_web_app(
             await active_ptb.initialize()
             await active_ptb.start()
 
-        # 3. Auto-register Telegram Webhook if RENDER_EXTERNAL_URL or WEBHOOK_BASE_URL is configured
         if (
             register_webhook_on_startup
             and cfg.webhook_base_url
@@ -98,15 +94,42 @@ def create_web_app(
             except Exception as exc:
                 logger.error("Failed to register Telegram webhook: %s", exc)
 
+        app.state._runtime_initialized = True
+
+    return cfg, active_ptb
+
+
+def create_web_app(
+    ptb_app: Application | None = None,
+    settings: Settings | None = None,
+    register_webhook_on_startup: bool = True,
+) -> FastAPI:
+    """
+    Create and configure the FastAPI application wrapping the python-telegram-bot Application.
+    """
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings is not None and getattr(app.state, "settings", None) is None:
+            app.state.settings = settings
+        if ptb_app is not None and getattr(app.state, "ptb_app", None) is None:
+            app.state.ptb_app = ptb_app
+            app.state._owns_ptb = False
+
+        _, active_ptb = await _ensure_runtime_ready(
+            app, register_webhook_on_startup=register_webhook_on_startup
+        )
         try:
             yield
         finally:
-            if owns_ptb:
+            if getattr(app.state, "_owns_ptb", False):
                 try:
                     await active_ptb.stop()
                     await active_ptb.shutdown()
                 except Exception as exc:
-                    logger.warning("Error shutting down PTB Application: %s", exc)
+                    logger.warning(
+                        "Error shutting down PTB Application: %s", exc
+                    )
 
     fastapi_app = FastAPI(
         title="Kurdistan Currency, Gold & Silver Bot Webhook API",
@@ -115,10 +138,12 @@ def create_web_app(
     )
     fastapi_app.state.settings = settings
     fastapi_app.state.ptb_app = ptb_app
+    fastapi_app.state._owns_ptb = ptb_app is None
+    fastapi_app.state._runtime_initialized = False
 
     @fastapi_app.get("/health")
     async def health_check() -> dict[str, str]:
-        """Health check endpoint for Render.com and uptime monitors."""
+        """Health check endpoint for Vercel, Render.com, and uptime monitors."""
         return {"status": "ok"}
 
     @fastapi_app.post("/webhook/{secret}")
@@ -126,16 +151,13 @@ def create_web_app(
         secret: str, request: Request
     ) -> dict[str, bool]:
         """Receive Telegram updates via webhook and dispatch to python-telegram-bot."""
-        cfg: Settings = request.app.state.settings or load_settings()
+        cfg, active_ptb = await _ensure_runtime_ready(
+            request.app,
+            register_webhook_on_startup=register_webhook_on_startup,
+        )
         if not _secrets_match(secret, cfg.webhook_secret):
             raise HTTPException(
                 status_code=403, detail="Invalid webhook secret"
-            )
-
-        active_ptb: Application | None = request.app.state.ptb_app
-        if active_ptb is None:
-            raise HTTPException(
-                status_code=503, detail="Telegram application not initialized"
             )
 
         try:
@@ -160,15 +182,12 @@ def create_web_app(
         External cron trigger endpoint (e.g. cron-job.org every 1-5 minutes):
         Validates ?key=<CRON_SECRET>, fetches latest live market prices, and checks active alerts.
         """
-        cfg: Settings = request.app.state.settings or load_settings()
+        cfg, active_ptb = await _ensure_runtime_ready(
+            request.app,
+            register_webhook_on_startup=register_webhook_on_startup,
+        )
         if not _secrets_match(key, cfg.cron_secret):
             raise HTTPException(status_code=403, detail="Invalid cron key")
-
-        active_ptb: Application | None = request.app.state.ptb_app
-        if active_ptb is None:
-            raise HTTPException(
-                status_code=503, detail="Telegram application not initialized"
-            )
 
         repo: DatabaseRepository = active_ptb.bot_data["repo"]
         provider: PriceProvider = active_ptb.bot_data["provider"]

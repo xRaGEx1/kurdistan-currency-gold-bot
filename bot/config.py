@@ -495,11 +495,31 @@ def load_settings() -> Settings:
     )
     webhook_secret = os.getenv("WEBHOOK_SECRET", "").strip()
     cron_secret = os.getenv("CRON_SECRET", "").strip()
+
+    vercel_url = (
+        os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+        or os.getenv("VERCEL_URL", "").strip()
+    )
+    if vercel_url and not vercel_url.startswith("http"):
+        vercel_url = f"https://{vercel_url}"
+
     webhook_base_url = (
         os.getenv("WEBHOOK_BASE_URL", "").strip()
         or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        or vercel_url
     )
-    db_path = os.getenv("DATABASE_PATH", "data/bot.db").strip() or "data/bot.db"
+
+    # On Vercel's read-only serverless filesystem, store SQLite in /tmp/bot.db
+    is_vercel = bool(os.getenv("VERCEL", "").strip())
+    raw_db_path = os.getenv("DATABASE_PATH", "").strip()
+    if is_vercel:
+        db_path = (
+            raw_db_path
+            if raw_db_path.startswith("/tmp/")
+            else "/tmp/bot.db"
+        )
+    else:
+        db_path = str(Path(raw_db_path or "data/bot.db"))
 
     return Settings(
         bot_token=bot_token,
@@ -514,6 +534,6 @@ def load_settings() -> Settings:
         webhook_secret=webhook_secret,
         cron_secret=cron_secret,
         webhook_base_url=webhook_base_url,
-        database_path=str(Path(db_path)),
+        database_path=db_path,
         timezone="Asia/Baghdad",
     )
